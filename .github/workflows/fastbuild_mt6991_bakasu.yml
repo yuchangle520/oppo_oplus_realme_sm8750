@@ -306,6 +306,12 @@ jobs:
           zip -r "../$AK3_NAME" ./*
           echo "ak3name=$AK3_NAME" >> $GITHUB_OUTPUT
 
+      - name: 上传 ZIP 工件
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
+          archive: false
+
   release:
     needs: build
     if: needs.build.result == 'success'
