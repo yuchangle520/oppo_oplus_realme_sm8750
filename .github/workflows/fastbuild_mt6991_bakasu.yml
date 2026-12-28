@@ -1,0 +1,351 @@
+name: (MT6991) 一加 Ace 5 至尊版 6.6.118 BakaSU 内核构建
+
+env:
+  TZ: Asia/Shanghai
+  ANDROID_VERSION: 'android15'
+  KERNEL_VERSION: '6.6'
+  SUB_VERSION: '118'
+  DEVICE_CODENAME: 'PLC110'
+  KERNEL_NAME: 'android15-8-g9bc34d5b0c79-abogki537459655-4k'
+  SOURCE_REPO: 'OnePlusOSS/android_kernel_oneplus_mt6991'
+  CCACHE_KEY: 'ccache-mt6991-6.6.118'
+
+on:
+  push:
+    paths:
+      - '.github/workflows/fastbuild_mt6991_bakasu.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      ksuver: ${{ steps.ksu_version.outputs.ksuver }}
+      ak3name: ${{ steps.create_zip.outputs.ak3name }}
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: 安装依赖 + 拉取官方源码 + clang18 工具链
+        run: |
+          rm -rf kernel_workspace
+          mkdir kernel_workspace
+          cd kernel_workspace
+
+          sudo apt-mark hold firefox &&
+          sudo apt-mark hold libc-bin &&
+          sudo apt purge -y man-db &&
+          sudo rm -rf /var/lib/man-db/auto-update &&
+          sudo apt update &&
+          sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev &
+
+          wget https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/ccache-x86-64 -O ccache &&
+          sudo cp -f ./ccache /usr/bin/ccache &&
+          sudo chmod +x /usr/bin/ccache &&
+          rm -f ./ccache &
+
+          BRANCH="oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra"
+          BRANCH_DIR="$(echo "$BRANCH" | tr '/' '-')"
+          aria2c -s16 -x16 -k1M "https://github.com/${{ env.SOURCE_REPO }}/archive/refs/heads/$BRANCH.zip" -o common.zip &&
+          unzip -q common.zip &&
+          mv "android_kernel_oneplus_mt6991-$BRANCH_DIR" common &&
+          rm -rf common.zip &
+
+          echo "正在下载 clang-r510928 ..." &&
+          mkdir -p clang18 &&
+          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip -o clang.zip &&
+          unzip -q clang.zip -d clang18 &&
+          rm -rf clang.zip &
+
+          echo "正在下载 build-tools ..." &&
+          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip -o build-tools.zip &&
+          unzip -q build-tools.zip &&
+          rm -rf build-tools.zip &
+
+          wait
+
+          rm -f common/android/abi_gki_protected_exports_* || true
+          for f in common/scripts/setlocalversion; do
+            sed -i 's/ -dirty//g' "$f"
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$f"
+          done
+
+          MK_VER="$(sed -n 's/^VERSION = //p' common/Makefile | head -1).$(sed -n 's/^PATCHLEVEL = //p' common/Makefile | head -1).$(sed -n 's/^SUBLEVEL = //p' common/Makefile | head -1)"
+          if [ "$MK_VER" != "${{ env.KERNEL_VERSION }}.118" ]; then
+            exit 1
+          fi
+
+      - name: 配置 ccache 目录
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache_${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=3G" >> $GITHUB_ENV
+          echo "CCACHE_REAL_KEY=${{ env.CCACHE_KEY }}-none" >> $GITHUB_ENV
+
+      - name: 载入 ccache 缓存
+        uses: actions/cache@v5
+        id: ccache-restore
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+          restore-keys: |
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-
+            ${{ env.CCACHE_REAL_KEY }}-
+
+      - name: 拉取公共预置 ccache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -d "${{ env.CCACHE_DIR }}" ] && [ "$(ls -A ${{ env.CCACHE_DIR }} 2>/dev/null)" ]; then
+            exit 0
+          fi
+          mkdir -p ${{ env.CCACHE_DIR }}
+          FILE_NAME="ccache-${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}.tar.zst"
+          if gh release download -p "$FILE_NAME" -R cctv18/public_ccache; then
+            tar -I zstd -xf "$FILE_NAME" -C ${{ env.CCACHE_DIR }}
+          fi
+
+      - name: 初始化 ccache
+        run: |
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="${{ env.CCACHE_MAXSIZE }}"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -o compression=true
+          ccache -s
+
+      - name: 添加 KernelSU
+        id: ksu_version
+        run: |
+          cd kernel_workspace
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+          echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
+          cd ./KernelSU
+          KSU_VERSION=$(expr $(git rev-list --count main 2>/dev/null) + 30700 2>/dev/null || echo 114514)
+          echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+          echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+
+          test -d ../common/drivers/kernelsu || { echo "::error::KernelSU 未写入 common/drivers/kernelsu"; exit 1; }
+          grep -q "kernelsu" ../common/drivers/Makefile || { echo "::error::common/drivers/Makefile 未挂上 KernelSU"; exit 1; }
+
+      - name: 应用 SUSFS 补丁
+        run: |
+          cd kernel_workspace
+          SUSFS_BASE="https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/susfs"
+          wget -q "$SUSFS_BASE/50_add_susfs_in_gki-android15-6.6.patch" -O ./common/50_add_susfs.patch
+          wget -q "$SUSFS_BASE/fs/susfs.c" -O ./common/fs/susfs.c
+          wget -q "$SUSFS_BASE/include/linux/susfs.h" -O ./common/include/linux/susfs.h
+          wget -q "$SUSFS_BASE/include/linux/susfs_def.h" -O ./common/include/linux/susfs_def.h
+          wget -q https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+          cd ./common
+          patch -p1 --dry-run < 50_add_susfs.patch
+          patch -p1 < 50_add_susfs.patch
+          patch -N -p1 -F 3 < 69_hide_stuff.patch || echo "::warning::69_hide_stuff 未完全套上"
+          test -f include/linux/susfs.h || { echo "::error::SUSFS 未生效（缺 include/linux/susfs.h）"; exit 1; }
+          grep -q "susfs" fs/stat.c || { echo "::error::SUSFS 未挂进 fs/stat.c"; exit 1; }
+
+      - name: 写入 SUSFS / KSU / 通用配置
+        run: |
+          cd kernel_workspace
+          DEF=./common/arch/arm64/configs/gki_defconfig
+          for c in KSU_SUSFS KSU_SUSFS_HAS_MAGIC_MOUNT KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+                   KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+                   KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+                   KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG \
+                   KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+            echo "CONFIG_$c=y" >> "$DEF"
+          done
+          echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n" >> "$DEF"
+          echo "CONFIG_KSU=y" >> "$DEF"
+          echo "CONFIG_TMPFS_XATTR=y" >> "$DEF"
+          echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$DEF"
+          echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> "$DEF"
+          sed -i 's/check_defconfig//' ./common/build.config.gki
+          sed -i '/^CONFIG_HEADERS_INSTALL=/d' "$DEF"
+          echo "CONFIG_HEADERS_INSTALL=y" >> "$DEF"
+          cd common
+          wget -q https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/other_patch/cve-2026-43499-rtmutex-6.6.patch
+          patch -p1 -F 3 < cve-2026-43499-rtmutex-6.6.patch || echo "::warning::CVE-2026-43499 未套上（上游可能已修）"
+
+      - name: ADIOS / 基带保护
+        run: |
+          cd kernel_workspace
+          DEF=./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MQ_IOSCHED_ADIOS=y" >> "$DEF"
+          echo "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y" >> "$DEF"
+          echo "CONFIG_BBG=y" >> "$DEF"
+          cd ./common
+          curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+
+      - name: 补 sched_ext sysfs 兼容接口（/sys/kernel/sched_ext）
+        run: |
+          cd kernel_workspace/common
+          wget -q https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/kernel-patches/0002-sched-ext-sysfs-compat.patch
+          patch -p1 --dry-run < 0002-sched-ext-sysfs-compat.patch
+          patch -p1 < 0002-sched-ext-sysfs-compat.patch
+          rm -f 0002-sched-ext-sysfs-compat.patch
+
+      - name: 固定官方 KMI 版本串
+        run: |
+          cd kernel_workspace/common
+          NAME="${{ env.KERNEL_NAME }}"
+          sed -i "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"-$NAME\"|" arch/arm64/configs/gki_defconfig
+          if grep -q '^CONFIG_LOCALVERSION_AUTO=' arch/arm64/configs/gki_defconfig; then
+            sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' arch/arm64/configs/gki_defconfig
+          else
+            echo "CONFIG_LOCALVERSION_AUTO=n" >> arch/arm64/configs/gki_defconfig
+          fi
+          sed -i 's|^echo "\${KERNELVERSION}.*|echo "${KERNELVERSION}${file_localversion}${config_localversion}${LOCALVERSION}"|' scripts/setlocalversion
+          tail -2 scripts/setlocalversion
+          grep -E '^CONFIG_LOCALVERSION' arch/arm64/configs/gki_defconfig
+
+      - name: 应用 hybridswap 空指针守卫补丁（MT6991 专用）
+        run: |
+          cd kernel_workspace
+          wget -q https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/kernel-patches/0001-hybridswap-lpc-null-guard.patch
+          cd common
+          patch -p1 < ../0001-hybridswap-lpc-null-guard.patch
+          grep -n "oplus_hybridswap_lpc_guard" kernel/Makefile
+          DEF=arch/arm64/configs/gki_defconfig
+          grep -q "^CONFIG_KPROBES=y" "$DEF" || echo "CONFIG_KPROBES=y" >> "$DEF"
+          grep -q "^CONFIG_KALLSYMS_ALL=y" "$DEF" || echo "CONFIG_KALLSYMS_ALL=y" >> "$DEF"
+
+      - name: 生成 defconfig 并校验
+        run: |
+          WORKDIR="$(pwd)"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          cd kernel_workspace/common
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out \
+               KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
+          EXPECT_LOCAL="CONFIG_LOCALVERSION=\"-${{ env.KERNEL_NAME }}\""
+          grep -E '^CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|MODVERSIONS|KSU|KSU_SUSFS)=' out/.config | head -20
+          grep -qxF "$EXPECT_LOCAL" out/.config || { echo "::error::CONFIG_LOCALVERSION 非预期: $EXPECT_LOCAL"; exit 1; }
+          grep -qxF "CONFIG_MODVERSIONS=y" out/.config || { echo "::error::CONFIG_MODVERSIONS 必须为 y"; exit 1; }
+          grep -qxF "CONFIG_KSU=y" out/.config || { echo "::error::CONFIG_KSU 未生效"; exit 1; }
+          grep -qxF "CONFIG_KSU_SUSFS=y" out/.config || { echo "::error::CONFIG_KSU_SUSFS 未生效"; exit 1; }
+
+      - name: 构建内核
+        run: |
+          WORKDIR="$(pwd)"
+          export PATH="/usr/lib/ccache:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          CLANG_DIR="$WORKDIR/kernel_workspace/clang18/bin"
+          $CLANG_DIR/clang --version | head -n 1
+          $CLANG_DIR/ld.lld --version | head -n 1
+
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="3G"
+          export CCACHE_IS_KERNEL_COMPILING="true"
+
+          cd kernel_workspace/common
+          wget https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/libfakestat.so
+          wget https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/libfaketimeMT.so
+          chmod 777 ./*.so
+          export FAKESTAT="2025-05-25 12:00:00"
+          export FAKETIME="@2025-05-25 13:00:00"
+          SO_DIR=$(pwd)
+          export PRELOAD_LIBS="$SO_DIR/libfakestat.so $SO_DIR/libfaketimeMT.so"
+          printf '#!/bin/bash\nexport LD_PRELOAD="%s"\nexport FAKESTAT="%s"\nexport FAKETIME="%s"\nccache clang "$@"\n' "$PRELOAD_LIBS" "$FAKESTAT" "$FAKETIME" > cc-wrapper
+          printf '#!/bin/bash\nexport LD_PRELOAD="%s"\nexport FAKESTAT="%s"\nexport FAKETIME="%s"\nld.lld "$@"\n' "$PRELOAD_LIBS" "$FAKESTAT" "$FAKETIME" > ld-wrapper
+          chmod +x cc-wrapper ld-wrapper
+
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
+               KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+          ccache -s || true
+
+      - name: 校验产物
+        run: |
+          cd kernel_workspace/common
+          NAME="${{ env.KERNEL_NAME }}"
+          EXPECT="${{ env.KERNEL_VERSION }}.118-$NAME"
+          UTS="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' out/include/generated/utsrelease.h)"
+          if [ "$UTS" != "$EXPECT" ]; then
+            exit 1
+          fi
+          strings out/vmlinux | grep -m1 -F "$EXPECT SMP" || { echo "::error::vmlinux 中找不到 vermagic"; exit 1; }
+          ls -lh out/arch/arm64/boot/Image
+          test -f out/kernel/oplus_hybridswap_lpc_guard.o || { echo "::error::hybridswap 守卫未编入"; exit 1; }
+          strings out/arch/arm64/boot/Image | grep -m1 "hybridswap-lpc-guard"
+          nm out/vmlinux | grep -q "scx_ops_enable" && echo "sched_ext(SCX) 已编入内核镜像" || echo "::warning::未找到 sched_ext 符号，请检查 CONFIG_SCHED_CLASS_EXT"
+          nm out/vmlinux | grep -q "scx_compat_sysfs_init" && echo "sched_ext sysfs 兼容接口已编入" || echo "::warning::未找到 sched_ext sysfs 兼容初始化"
+
+      - name: 保存 ccache
+        if: steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+
+      - name: 打包 AnyKernel3
+        id: create_zip
+        run: |
+          cd kernel_workspace
+          git clone https://github.com/cctv18/AnyKernel3 --depth=1
+          rm -rf ./AnyKernel3/.git
+          cd AnyKernel3
+          cp ../common/out/arch/arm64/boot/Image ./Image
+          test -f ./Image || { echo "::error::Image 缺失"; exit 1; }
+          NAME="${{ env.KERNEL_NAME }}"
+          AK3_NAME="AnyKernel3_MT6991_${{ env.KERNEL_VERSION }}.118-$NAME.zip"
+          zip -r "../$AK3_NAME" ./*
+          echo "ak3name=$AK3_NAME" >> $GITHUB_OUTPUT
+
+  release:
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 下载工件
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.ak3name }}
+          path: ./release_zips
+          skip-decompress: true
+
+      - name: 创建 Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NAME="${{ env.KERNEL_NAME }}"
+          VER="${{ env.KERNEL_VERSION }}.118-$NAME"
+          TAG="OPPO-OPlus-Realme-$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')"
+          cat << EOF > release_notes.md
+          - 内核版本: $VER（与官方一致：uname -r = 6.6.118-$NAME）
+          - 源码: ${{ env.SOURCE_REPO }} @ oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra
+          - KernelSU: bakasu (${{ needs.build.outputs.ksuver }})
+          - SUSFS: true / LZ4: false / LZ4KD: false
+          - BBR: false / Droidspaces: false / ADIOS: true
+          - Re-Kernel: false / 基带保护: true
+          - 内置 hybridswap 空指针守卫
+
+          - 只替换 boot 里的 Image，vendor_dlkm 官方模块不动；能否加载取决于符号 CRC，刷前务必备份 boot。
+          - 刷后异常自查：adb shell dmesg | grep -iE "disagrees about version|Unknown symbol"
+
+          1. 用 KernelFlasher / HorizonKernelFlasher 或 Recovery 刷入，刷前备份 boot。
+          2. 首次开机较慢属正常。
+
+          EOF
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "MT6991 Ace5Ultra $VER" \
+            --notes-file release_notes.md \
+            release_zips/AnyKernel3_*.zip
