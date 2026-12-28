@@ -39,11 +39,6 @@ jobs:
           sudo apt update &&
           sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev &
 
-          wget https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/ccache-x86-64 -O ccache &&
-          sudo cp -f ./ccache /usr/bin/ccache &&
-          sudo chmod +x /usr/bin/ccache &&
-          rm -f ./ccache &
-
           BRANCH="oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra"
           BRANCH_DIR="$(echo "$BRANCH" | tr '/' '-')"
           aria2c -s16 -x16 -k1M "https://github.com/${{ env.SOURCE_REPO }}/archive/refs/heads/$BRANCH.zip" -o common.zip &&
@@ -63,6 +58,13 @@ jobs:
           rm -rf build-tools.zip &
 
           wait
+
+          for i in 1 2 3 4 5 6; do
+            wget -q https://github.com/bocchi810/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/ccache-x86-64 -O ccache && break
+            sleep 6
+          done
+          test -s ccache || { echo "::error::ccache binary download failed"; exit 1; }
+          sudo cp -f ./ccache /usr/bin/ccache && sudo chmod +x /usr/bin/ccache && rm -f ./ccache
 
           rm -f common/android/abi_gki_protected_exports_* || true
           for f in common/scripts/setlocalversion; do
