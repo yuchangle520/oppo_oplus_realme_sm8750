@@ -299,10 +299,10 @@ jobs:
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
         with:
+          name: stock498-artifacts
           path: |
             ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
             ${{ github.workspace }}/kernel_workspace/MT6991_stock498_metadata.zip
-          archive: false
 
   release:
     needs: build
@@ -315,9 +315,8 @@ jobs:
       - name: 下载工件
         uses: actions/download-artifact@v8
         with:
+          name: stock498-artifacts
           path: ./release_zips
-          skip-decompress: true
-          merge-multiple: true
 
       - name: 创建 Release
         env:
